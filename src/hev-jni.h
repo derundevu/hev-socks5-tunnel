@@ -10,4 +10,11 @@
 #ifndef __HEV_JNI_H__
 #define __HEV_JNI_H__
 
+#include <lwip/ip_addr.h>
+
+int hev_jni_should_allow_connection (int protocol, const ip_addr_t *local_ip,
+                                     u16_t local_port,
+                                     const ip_addr_t *remote_ip,
+                                     u16_t remote_port);
+
 #endif /* __HEV_JNI_H__ */
