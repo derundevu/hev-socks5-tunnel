@@ -36,6 +36,7 @@
 #include "hev-config.h"
 #include "hev-logger.h"
 #include "hev-tunnel.h"
+#include "hev-jni.h"
 #include "hev-compiler.h"
 #include "hev-mapped-dns.h"
 #include "hev-config-const.h"
@@ -208,6 +209,15 @@ tcp_accept_handler (void *arg, struct tcp_pcb *pcb, err_t err)
     if (!READ_ONCE (run))
         return ERR_RST;
 
+#ifdef ANDROID
+    if (!hev_jni_should_allow_connection (IP_PROTO_TCP, &pcb->remote_ip,
+                                          pcb->remote_port, &pcb->local_ip,
+                                          pcb->local_port)) {
+        tcp_abort (pcb);
+        return ERR_ABRT;
+    }
+#endif
+
     tcp = hev_socks5_session_tcp_new (pcb, &mutex);
     if (!tcp)
         return ERR_MEM;
@@ -273,6 +283,8 @@ udp_recv_handler (void *arg, struct udp_pcb *pcb, struct pbuf *p,
     HevTask *task;
 
     if (!READ_ONCE (run)) {
+        if (p)
+            pbuf_free (p);
         udp_remove (pcb);
         return;
     }

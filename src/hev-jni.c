@@ -36,6 +36,7 @@
 #define N_ELEMENTS(arr) (sizeof (arr) / sizeof ((arr)[0]))
 
 typedef struct _ThreadData ThreadData;
+typedef struct _OwnerCheckState OwnerCheckState;
 
 struct _ThreadData
 {
@@ -43,18 +44,44 @@ struct _ThreadData
     int fd;
 };
 
+struct _OwnerCheckState
+{
+    int protocol;
+    u16_t local_port;
+    u16_t remote_port;
+    int result;
+    char local_addr[48];
+    char remote_addr[48];
+};
+
 static atomic_int is_running;
 static int thread_joinable;
 static JavaVM *java_vm;
 static pthread_t work_thread;
 static pthread_mutex_t mutex;
+static pthread_t owner_check_thread;
+static pthread_mutex_t owner_check_mutex;
+static pthread_cond_t owner_check_cond;
 static pthread_key_t current_jni_env;
+static jobject service_instance;
+static jmethodID should_allow_connection_method;
+static jmethodID should_use_owner_check_method;
+static int owner_check_enabled;
+static int owner_check_thread_running;
+static int owner_check_stop_requested;
+static int owner_check_request_pending;
+static int owner_check_response_pending;
+static OwnerCheckState owner_check_state;
 
 static jboolean native_start_service (JNIEnv *env, jobject thiz,
-                                      jstring conig_path, jint fd);
+                                      jstring config_path, jint fd);
 static jboolean native_stop_service (JNIEnv *env, jobject thiz);
 static jboolean native_is_running (JNIEnv *env, jobject thiz);
 static jlongArray native_get_stats (JNIEnv *env, jobject thiz);
+static JNIEnv *get_jni_env (void);
+static void *owner_check_thread_handler (void *data);
+static void stop_owner_check_thread (void);
+static void release_owner_check (JNIEnv *env);
 
 static JNINativeMethod native_methods[] = {
     { "TProxyStartService", "(Ljava/lang/String;I)Z",
@@ -93,6 +120,8 @@ JNI_OnLoad (JavaVM *vm, void *reserved)
 
     pthread_key_create (&current_jni_env, detach_current_thread);
     pthread_mutex_init (&mutex, NULL);
+    pthread_mutex_init (&owner_check_mutex, NULL);
+    pthread_cond_init (&owner_check_cond, NULL);
 
     return JNI_VERSION_1_4;
 }
@@ -112,11 +141,88 @@ thread_handler (void *data)
     return NULL;
 }
 
+static void *
+owner_check_thread_handler (void *data)
+{
+    JNIEnv *env;
+
+    env = get_jni_env ();
+
+    pthread_mutex_lock (&owner_check_mutex);
+    for (;;) {
+        OwnerCheckState request;
+        jboolean allowed;
+        jstring local_addr;
+        jstring remote_addr;
+
+        while (!owner_check_request_pending && !owner_check_stop_requested)
+            pthread_cond_wait (&owner_check_cond, &owner_check_mutex);
+
+        if (owner_check_stop_requested) {
+            pthread_mutex_unlock (&owner_check_mutex);
+            return NULL;
+        }
+
+        memcpy (&request, &owner_check_state, sizeof (request));
+        owner_check_request_pending = 0;
+        pthread_mutex_unlock (&owner_check_mutex);
+
+        request.result = 1;
+        local_addr = NULL;
+        remote_addr = NULL;
+        if (env && service_instance && should_allow_connection_method) {
+            local_addr = (*env)->NewStringUTF (env, request.local_addr);
+            remote_addr = (*env)->NewStringUTF (env, request.remote_addr);
+            if (local_addr && remote_addr) {
+                allowed =
+                    (*env)->CallBooleanMethod (env, service_instance,
+                                               should_allow_connection_method,
+                                               request.protocol, local_addr,
+                                               (jint)request.local_port,
+                                               remote_addr,
+                                               (jint)request.remote_port);
+                if ((*env)->ExceptionCheck (env)) {
+                    (*env)->ExceptionClear (env);
+                } else {
+                    request.result = allowed ? 1 : 0;
+                }
+            }
+        }
+
+        if (local_addr)
+            (*env)->DeleteLocalRef (env, local_addr);
+        if (remote_addr)
+            (*env)->DeleteLocalRef (env, remote_addr);
+
+        pthread_mutex_lock (&owner_check_mutex);
+        owner_check_state.result = request.result;
+        owner_check_response_pending = 1;
+        pthread_cond_broadcast (&owner_check_cond);
+    }
+}
+
+static JNIEnv *
+get_jni_env (void)
+{
+    JNIEnv *env;
+
+    env = pthread_getspecific (current_jni_env);
+    if (env)
+        return env;
+
+    if ((*java_vm)->AttachCurrentThread (java_vm, &env, NULL) != JNI_OK)
+        return NULL;
+
+    pthread_setspecific (current_jni_env, env);
+    return env;
+}
+
 static jboolean
 native_start_service (JNIEnv *env, jobject thiz, jstring config_path, jint fd)
 {
     const jbyte *bytes;
     ThreadData *tdata;
+    jclass klass;
     int res;
     jboolean result = JNI_FALSE;
 
@@ -126,9 +232,11 @@ native_start_service (JNIEnv *env, jobject thiz, jstring config_path, jint fd)
         goto exit;
 
     if (thread_joinable) {
-        pthread_join (work_thread, NULL);
+        if (pthread_join (work_thread, NULL) != 0)
+            goto exit;
         thread_joinable = 0;
     }
+    release_owner_check (env);
 
     tdata = malloc (sizeof (ThreadData));
     if (!tdata)
@@ -147,17 +255,49 @@ native_start_service (JNIEnv *env, jobject thiz, jstring config_path, jint fd)
         goto exit;
     }
 
+    service_instance = (*env)->NewGlobalRef (env, thiz);
+    if (!service_instance)
+        goto free_data;
+    klass = (*env)->GetObjectClass (env, thiz);
+    if (!klass)
+        goto free_data;
+    should_use_owner_check_method =
+        (*env)->GetMethodID (env, klass, "shouldUseTunConnectionOwnerCheck", "()Z");
+    if (!(*env)->ExceptionCheck (env))
+        should_allow_connection_method =
+            (*env)->GetMethodID (env, klass, "shouldAllowTunConnection",
+                                 "(ILjava/lang/String;ILjava/lang/String;I)Z");
+    (*env)->DeleteLocalRef (env, klass);
+    if ((*env)->ExceptionCheck (env))
+        goto free_data;
+    owner_check_enabled =
+        (*env)->CallBooleanMethod (env, thiz, should_use_owner_check_method);
+    if ((*env)->ExceptionCheck (env))
+        goto free_data;
+
+    if (owner_check_enabled) {
+        res = pthread_create (&owner_check_thread, NULL,
+                              owner_check_thread_handler, NULL);
+        if (res == 0)
+            owner_check_thread_running = 1;
+        else
+            owner_check_enabled = 0;
+    }
+
     atomic_store_explicit (&is_running, 1, memory_order_release);
     res = pthread_create (&work_thread, NULL, thread_handler, tdata);
     if (res != 0) {
         atomic_store_explicit (&is_running, 0, memory_order_release);
-        free (tdata->path);
-        free (tdata);
-        goto exit;
+        goto free_data;
     }
 
     thread_joinable = 1;
     result = JNI_TRUE;
+    goto exit;
+free_data:
+    release_owner_check (env);
+    free (tdata->path);
+    free (tdata);
 exit:
     pthread_mutex_unlock (&mutex);
     return result;
@@ -170,15 +310,17 @@ native_stop_service (JNIEnv *env, jobject thiz)
 
     pthread_mutex_lock (&mutex);
 
-    if (!thread_joinable)
-        goto exit;
+    if (thread_joinable) {
+        if (atomic_load_explicit (&is_running, memory_order_acquire))
+            hev_socks5_tunnel_quit ();
+        res = pthread_join (work_thread, NULL);
+        if (res != 0)
+            goto exit;
+        thread_joinable = 0;
+    }
 
-    if (atomic_load_explicit (&is_running, memory_order_acquire))
-        hev_socks5_tunnel_quit ();
-    res = pthread_join (work_thread, NULL);
-
-    thread_joinable = 0;
     atomic_store_explicit (&is_running, 0, memory_order_release);
+    release_owner_check (env);
 exit:
     pthread_mutex_unlock (&mutex);
     return res == 0 ? JNI_TRUE : JNI_FALSE;
@@ -189,6 +331,42 @@ native_is_running (JNIEnv *env, jobject thiz)
 {
     return atomic_load_explicit (&is_running, memory_order_acquire) ? JNI_TRUE :
                                                                       JNI_FALSE;
+}
+
+static void
+stop_owner_check_thread (void)
+{
+    if (!owner_check_thread_running)
+        return;
+
+    pthread_mutex_lock (&owner_check_mutex);
+    owner_check_stop_requested = 1;
+    pthread_cond_broadcast (&owner_check_cond);
+    pthread_mutex_unlock (&owner_check_mutex);
+
+    pthread_join (owner_check_thread, NULL);
+
+    pthread_mutex_lock (&owner_check_mutex);
+    owner_check_thread_running = 0;
+    owner_check_stop_requested = 0;
+    owner_check_request_pending = 0;
+    owner_check_response_pending = 0;
+    memset (&owner_check_state, 0, sizeof (owner_check_state));
+    pthread_mutex_unlock (&owner_check_mutex);
+}
+
+static void
+release_owner_check (JNIEnv *env)
+{
+    /* The tunnel must be joined before releasing its callback worker/ref. */
+    stop_owner_check_thread ();
+    if (service_instance) {
+        (*env)->DeleteGlobalRef (env, service_instance);
+        service_instance = NULL;
+    }
+    owner_check_enabled = 0;
+    should_use_owner_check_method = NULL;
+    should_allow_connection_method = NULL;
 }
 
 static jlongArray
@@ -208,6 +386,55 @@ native_get_stats (JNIEnv *env, jobject thiz)
     (*env)->SetLongArrayRegion (env, res, 0, 4, array);
 
     return res;
+}
+
+int
+hev_jni_should_allow_connection (int protocol, const ip_addr_t *local_ip,
+                                 u16_t local_port, const ip_addr_t *remote_ip,
+                                 u16_t remote_port)
+{
+    char local_buf[48];
+    char remote_buf[48];
+    int result;
+
+    if (!service_instance || !should_allow_connection_method)
+        return 1;
+
+    if (!owner_check_enabled)
+        return 1;
+
+    if (!local_ip || !remote_ip)
+        return 1;
+
+    if (!owner_check_thread_running)
+        return 1;
+    if (!ipaddr_ntoa_r (local_ip, local_buf, sizeof (local_buf)))
+        return 1;
+    if (!ipaddr_ntoa_r (remote_ip, remote_buf, sizeof (remote_buf)))
+        return 1;
+
+    pthread_mutex_lock (&owner_check_mutex);
+    while ((owner_check_request_pending || owner_check_response_pending) &&
+           !owner_check_stop_requested)
+        pthread_cond_wait (&owner_check_cond, &owner_check_mutex);
+
+    owner_check_state.protocol = protocol;
+    owner_check_state.local_port = local_port;
+    owner_check_state.remote_port = remote_port;
+    memcpy (owner_check_state.local_addr, local_buf, sizeof (local_buf));
+    memcpy (owner_check_state.remote_addr, remote_buf, sizeof (remote_buf));
+    owner_check_request_pending = 1;
+    owner_check_response_pending = 0;
+    pthread_cond_broadcast (&owner_check_cond);
+
+    while (!owner_check_response_pending && !owner_check_stop_requested)
+        pthread_cond_wait (&owner_check_cond, &owner_check_mutex);
+
+    result = owner_check_stop_requested ? 1 : owner_check_state.result;
+    owner_check_response_pending = 0;
+    pthread_mutex_unlock (&owner_check_mutex);
+
+    return result ? 1 : 0;
 }
 
 #endif /* ANDROID */
