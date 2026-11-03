@@ -13,10 +13,12 @@
 #ifdef ANDROID
 #include <lwip/ip_addr.h>
 
-int hev_jni_should_allow_connection (int protocol, const ip_addr_t *local_ip,
-                                     u16_t local_port,
-                                     const ip_addr_t *remote_ip,
-                                     u16_t remote_port);
+void hev_jni_cancel_owner_requests (void);
+
+/* Called from a session task before SOCKS authentication, not from lwIP. */
+int hev_jni_resolve_connection (int protocol, const ip_addr_t *local_ip,
+                                 u16_t local_port, const ip_addr_t *remote_ip,
+                                 u16_t remote_port, int *uid);
 #endif
 
 #endif /* __HEV_JNI_H__ */

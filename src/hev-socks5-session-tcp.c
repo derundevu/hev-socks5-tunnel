@@ -337,6 +337,13 @@ hev_socks5_session_tcp_construct (HevSocks5SessionTCP *self,
     self->pcb = pcb;
     self->mutex = mutex;
     self->data.self = self;
+#ifdef ANDROID
+    ip_addr_copy (self->data.local_ip, pcb->remote_ip);
+    ip_addr_copy (self->data.remote_ip, pcb->local_ip);
+    self->data.local_port = pcb->remote_port;
+    self->data.remote_port = pcb->local_port;
+    self->data.protocol = IP_PROTO_TCP;
+#endif
 
     return 0;
 }

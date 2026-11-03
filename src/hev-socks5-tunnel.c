@@ -209,15 +209,6 @@ tcp_accept_handler (void *arg, struct tcp_pcb *pcb, err_t err)
     if (!READ_ONCE (run))
         return ERR_RST;
 
-#ifdef ANDROID
-    if (!hev_jni_should_allow_connection (IP_PROTO_TCP, &pcb->remote_ip,
-                                          pcb->remote_port, &pcb->local_ip,
-                                          pcb->local_port)) {
-        tcp_abort (pcb);
-        return ERR_ABRT;
-    }
-#endif
-
     tcp = hev_socks5_session_tcp_new (pcb, &mutex);
     if (!tcp)
         return ERR_MEM;
@@ -333,6 +324,9 @@ event_task_entry (void *data)
 
     WRITE_ONCE (run, 0);
     atomic_fetch_and (&tsync, ~SYNC_SENT);
+#ifdef ANDROID
+    hev_jni_cancel_owner_requests ();
+#endif
 
     node = hev_list_first (&session_set);
     for (; node; node = hev_list_node_next (node)) {

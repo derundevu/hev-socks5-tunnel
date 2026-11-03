@@ -7,9 +7,12 @@
  ============================================================================
  */
 
+#include <stdio.h>
 #include <string.h>
 
 #include "hev-utils.h"
+#include "hev-compiler.h"
+#include "hev-jni.h"
 #include "hev-logger.h"
 #include "hev-config.h"
 #include "hev-config-const.h"
@@ -28,6 +31,27 @@ hev_socks5_session_run (HevSocks5Session *self)
     LOG_D ("%p socks5 session run", self);
 
     srv = hev_config_get_socks5_server ();
+#ifdef ANDROID
+    {
+        HevSocks5SessionData *data;
+        HevListNode *node;
+        int uid;
+
+        if (!hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+            return;
+        node = hev_socks5_session_get_node (self);
+        data = container_of (node, HevSocks5SessionData, node);
+        if (!hev_jni_resolve_connection (data->protocol, &data->local_ip,
+                                         data->local_port, &data->remote_ip,
+                                         data->remote_port, &uid))
+            return;
+        if (!hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+            return;
+        if (srv->user && srv->pass && uid >= 0)
+            snprintf (data->auth_user, sizeof (data->auth_user),
+                      "yaxc.uid.%d", uid);
+    }
+#endif
 
     res = hev_socks5_client_connect (HEV_SOCKS5_CLIENT (self), srv->addr,
                                      srv->port);
@@ -37,9 +61,15 @@ hev_socks5_session_run (HevSocks5Session *self)
     }
 
     if (srv->user && srv->pass) {
-        hev_socks5_client_set_auth (HEV_SOCKS5_CLIENT (self), srv->user,
-                                    srv->pass);
-        LOG_D ("%p socks5 client auth %s:%s", self, srv->user, srv->pass);
+        const char *user = srv->user;
+#ifdef ANDROID
+        HevListNode *node = hev_socks5_session_get_node (self);
+        HevSocks5SessionData *data =
+            container_of (node, HevSocks5SessionData, node);
+        if (data->auth_user[0])
+            user = data->auth_user;
+#endif
+        hev_socks5_client_set_auth (HEV_SOCKS5_CLIENT (self), user, srv->pass);
     }
 
     res = hev_socks5_client_handshake (HEV_SOCKS5_CLIENT (self), srv->pipeline);

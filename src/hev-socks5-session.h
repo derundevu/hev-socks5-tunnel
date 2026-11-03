@@ -14,6 +14,10 @@
 
 #include "hev-list.h"
 
+#ifdef ANDROID
+#include <lwip/ip_addr.h>
+#endif
+
 #define HEV_SOCKS5_SESSION(p) ((HevSocks5Session *)p)
 #define HEV_SOCKS5_SESSION_IFACE(p) ((HevSocks5SessionIface *)p)
 #define HEV_SOCKS5_SESSION_TYPE (hev_socks5_session_iface ())
@@ -27,6 +31,14 @@ struct _HevSocks5SessionData
     HevListNode node;
     HevTask *task;
     HevSocks5Session *self;
+#ifdef ANDROID
+    ip_addr_t local_ip;
+    ip_addr_t remote_ip;
+    u16_t local_port;
+    u16_t remote_port;
+    int protocol;
+    char auth_user[sizeof ("yaxc.uid.") + 10];
+#endif
 };
 
 struct _HevSocks5SessionIface

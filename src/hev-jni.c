@@ -9,6 +9,7 @@
 
 #ifdef ANDROID
 
+#include <errno.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -17,6 +18,13 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+
+#include <hev-task.h>
+#include <hev-task-io.h>
+#include <hev-task-mutex.h>
 
 #include "hev-main.h"
 
@@ -50,6 +58,7 @@ struct _OwnerCheckState
     u16_t local_port;
     u16_t remote_port;
     int result;
+    int uid;
     char local_addr[48];
     char remote_addr[48];
 };
@@ -62,15 +71,17 @@ static pthread_mutex_t mutex;
 static pthread_t owner_check_thread;
 static pthread_mutex_t owner_check_mutex;
 static pthread_cond_t owner_check_cond;
+static HevTaskMutex owner_check_task_mutex;
+static int owner_check_fds[2] = { -1, -1 };
 static pthread_key_t current_jni_env;
 static jobject service_instance;
 static jmethodID should_allow_connection_method;
 static jmethodID should_use_owner_check_method;
+static jmethodID connection_owner_uid_method;
 static int owner_check_enabled;
 static int owner_check_thread_running;
 static int owner_check_stop_requested;
 static int owner_check_request_pending;
-static int owner_check_response_pending;
 static OwnerCheckState owner_check_state;
 
 static jboolean native_start_service (JNIEnv *env, jobject thiz,
@@ -152,6 +163,9 @@ owner_check_thread_handler (void *data)
     for (;;) {
         OwnerCheckState request;
         jboolean allowed;
+        jint uid;
+        char ready = 1;
+        ssize_t size;
         jstring local_addr;
         jstring remote_addr;
 
@@ -167,12 +181,14 @@ owner_check_thread_handler (void *data)
         owner_check_request_pending = 0;
         pthread_mutex_unlock (&owner_check_mutex);
 
-        request.result = 1;
+        request.result = 0;
+        request.uid = -1;
         local_addr = NULL;
         remote_addr = NULL;
         if (env && service_instance && should_allow_connection_method) {
             local_addr = (*env)->NewStringUTF (env, request.local_addr);
-            remote_addr = (*env)->NewStringUTF (env, request.remote_addr);
+            if (local_addr)
+                remote_addr = (*env)->NewStringUTF (env, request.remote_addr);
             if (local_addr && remote_addr) {
                 allowed =
                     (*env)->CallBooleanMethod (env, service_instance,
@@ -187,6 +203,21 @@ owner_check_thread_handler (void *data)
                     request.result = allowed ? 1 : 0;
                 }
             }
+            if (request.result && local_addr && remote_addr &&
+                connection_owner_uid_method) {
+                uid = (*env)->CallIntMethod (env, service_instance,
+                                             connection_owner_uid_method,
+                                             request.protocol, local_addr,
+                                             (jint)request.local_port,
+                                             remote_addr,
+                                             (jint)request.remote_port);
+                if ((*env)->ExceptionCheck (env))
+                    (*env)->ExceptionClear (env);
+                else if (uid >= 0)
+                    request.uid = uid;
+            }
+            if ((*env)->ExceptionCheck (env))
+                (*env)->ExceptionClear (env);
         }
 
         if (local_addr)
@@ -196,8 +227,17 @@ owner_check_thread_handler (void *data)
 
         pthread_mutex_lock (&owner_check_mutex);
         owner_check_state.result = request.result;
-        owner_check_response_pending = 1;
-        pthread_cond_broadcast (&owner_check_cond);
+        owner_check_state.uid = request.uid;
+        pthread_mutex_unlock (&owner_check_mutex);
+
+        do {
+            size = send (owner_check_fds[1], &ready, sizeof (ready),
+                         MSG_NOSIGNAL);
+        } while (size < 0 && errno == EINTR);
+        if (size != sizeof (ready))
+            shutdown (owner_check_fds[1], SHUT_WR);
+
+        pthread_mutex_lock (&owner_check_mutex);
     }
 }
 
@@ -267,6 +307,10 @@ native_start_service (JNIEnv *env, jobject thiz, jstring config_path, jint fd)
         should_allow_connection_method =
             (*env)->GetMethodID (env, klass, "shouldAllowTunConnection",
                                  "(ILjava/lang/String;ILjava/lang/String;I)Z");
+    if (!(*env)->ExceptionCheck (env))
+        connection_owner_uid_method =
+            (*env)->GetMethodID (env, klass, "tunConnectionOwnerUid",
+                                 "(ILjava/lang/String;ILjava/lang/String;I)I");
     (*env)->DeleteLocalRef (env, klass);
     if ((*env)->ExceptionCheck (env))
         goto free_data;
@@ -276,12 +320,19 @@ native_start_service (JNIEnv *env, jobject thiz, jstring config_path, jint fd)
         goto free_data;
 
     if (owner_check_enabled) {
+        int nonblock = 1;
+
+        if (socketpair (PF_LOCAL, SOCK_STREAM, 0, owner_check_fds) < 0)
+            goto free_data;
+        if (ioctl (owner_check_fds[0], FIONBIO, &nonblock) < 0)
+            goto free_data;
+        hev_task_mutex_init (&owner_check_task_mutex);
         res = pthread_create (&owner_check_thread, NULL,
                               owner_check_thread_handler, NULL);
         if (res == 0)
             owner_check_thread_running = 1;
         else
-            owner_check_enabled = 0;
+            goto free_data;
     }
 
     atomic_store_explicit (&is_running, 1, memory_order_release);
@@ -350,7 +401,6 @@ stop_owner_check_thread (void)
     owner_check_thread_running = 0;
     owner_check_stop_requested = 0;
     owner_check_request_pending = 0;
-    owner_check_response_pending = 0;
     memset (&owner_check_state, 0, sizeof (owner_check_state));
     pthread_mutex_unlock (&owner_check_mutex);
 }
@@ -364,9 +414,18 @@ release_owner_check (JNIEnv *env)
         (*env)->DeleteGlobalRef (env, service_instance);
         service_instance = NULL;
     }
+    if (owner_check_fds[0] >= 0) {
+        close (owner_check_fds[0]);
+        owner_check_fds[0] = -1;
+    }
+    if (owner_check_fds[1] >= 0) {
+        close (owner_check_fds[1]);
+        owner_check_fds[1] = -1;
+    }
     owner_check_enabled = 0;
     should_use_owner_check_method = NULL;
     should_allow_connection_method = NULL;
+    connection_owner_uid_method = NULL;
 }
 
 static jlongArray
@@ -388,53 +447,74 @@ native_get_stats (JNIEnv *env, jobject thiz)
     return res;
 }
 
-int
-hev_jni_should_allow_connection (int protocol, const ip_addr_t *local_ip,
-                                 u16_t local_port, const ip_addr_t *remote_ip,
-                                 u16_t remote_port)
+void
+hev_jni_cancel_owner_requests (void)
 {
-    char local_buf[48];
-    char remote_buf[48];
-    int result;
+    /* The in-flight callback is drained before its session can finish. */
+    owner_check_enabled = 0;
+}
 
-    if (!service_instance || !should_allow_connection_method)
-        return 1;
+int
+hev_jni_resolve_connection (int protocol, const ip_addr_t *local_ip,
+                             u16_t local_port, const ip_addr_t *remote_ip,
+                             u16_t remote_port, int *uid)
+{
+    OwnerCheckState request = { .result = 0, .uid = -1 };
+    HevTask *task = hev_task_self ();
+    char ready;
+    ssize_t size;
+    int result = 0;
 
-    if (!owner_check_enabled)
-        return 1;
-
+    *uid = -1;
+    if (!owner_check_enabled || !owner_check_thread_running)
+        return owner_check_thread_running ? 0 : 1;
     if (!local_ip || !remote_ip)
-        return 1;
+        return 0;
+    if (!ipaddr_ntoa_r (local_ip, request.local_addr, sizeof (request.local_addr)))
+        return 0;
+    if (!ipaddr_ntoa_r (remote_ip, request.remote_addr,
+                        sizeof (request.remote_addr)))
+        return 0;
 
-    if (!owner_check_thread_running)
-        return 1;
-    if (!ipaddr_ntoa_r (local_ip, local_buf, sizeof (local_buf)))
-        return 1;
-    if (!ipaddr_ntoa_r (remote_ip, remote_buf, sizeof (remote_buf)))
-        return 1;
+    request.protocol = protocol;
+    request.local_port = local_port;
+    request.remote_port = remote_port;
+
+    /*
+     * Only session tasks enter here, never an lwIP callback. Serialize the
+     * single worker mailbox cooperatively; Android's owner lookup runs on
+     * its pthread and a socket notification wakes the waiting session.
+     */
+    hev_task_mutex_lock (&owner_check_task_mutex);
+    if (!owner_check_enabled ||
+        hev_task_add_fd (task, owner_check_fds[0], POLLIN) < 0)
+        goto exit;
 
     pthread_mutex_lock (&owner_check_mutex);
-    while ((owner_check_request_pending || owner_check_response_pending) &&
-           !owner_check_stop_requested)
-        pthread_cond_wait (&owner_check_cond, &owner_check_mutex);
-
-    owner_check_state.protocol = protocol;
-    owner_check_state.local_port = local_port;
-    owner_check_state.remote_port = remote_port;
-    memcpy (owner_check_state.local_addr, local_buf, sizeof (local_buf));
-    memcpy (owner_check_state.remote_addr, remote_buf, sizeof (remote_buf));
+    owner_check_state = request;
     owner_check_request_pending = 1;
-    owner_check_response_pending = 0;
-    pthread_cond_broadcast (&owner_check_cond);
-
-    while (!owner_check_response_pending && !owner_check_stop_requested)
-        pthread_cond_wait (&owner_check_cond, &owner_check_mutex);
-
-    result = owner_check_stop_requested ? 1 : owner_check_state.result;
-    owner_check_response_pending = 0;
+    pthread_cond_signal (&owner_check_cond);
     pthread_mutex_unlock (&owner_check_mutex);
 
-    return result ? 1 : 0;
+    do {
+        size = hev_task_io_read (owner_check_fds[0], &ready, sizeof (ready),
+                                 NULL, NULL);
+    } while (size < 0 && errno == EINTR);
+    hev_task_del_fd (task, owner_check_fds[0]);
+
+    if (size == sizeof (ready)) {
+        pthread_mutex_lock (&owner_check_mutex);
+        result = owner_check_state.result;
+        *uid = owner_check_state.uid;
+        pthread_mutex_unlock (&owner_check_mutex);
+    } else {
+        /* A broken channel must not apply an old response to another flow. */
+        owner_check_enabled = 0;
+    }
+
+exit:
+    hev_task_mutex_unlock (&owner_check_task_mutex);
+    return result;
 }
 
 #endif /* ANDROID */
